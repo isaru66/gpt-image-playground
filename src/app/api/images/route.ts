@@ -1,3 +1,4 @@
+import { DefaultAzureCredential, getBearerTokenProvider } from '@azure/identity';
 import crypto from 'crypto';
 import fs from 'fs/promises';
 import { NextRequest, NextResponse } from 'next/server';
@@ -23,10 +24,145 @@ type StreamingEvent = {
     error?: string;
 };
 
-const openai = new OpenAI({
-    apiKey: process.env.OPENAI_API_KEY,
-    baseURL: process.env.OPENAI_API_BASE_URL
-});
+const AZURE_OPENAI_SCOPE = 'https://cognitiveservices.azure.com/.default';
+const OUTBOUND_HTTP_LOG_PREFIX = '[azure-openai outbound]';
+
+class ServerConfigurationError extends Error {
+    status = 500;
+}
+
+type AzureOpenAIConfig = {
+    endpoint: string;
+    deploymentName: string;
+};
+
+let cachedAzureOpenAIClient: OpenAI | null = null;
+let cachedAzureOpenAIConfigKey: string | null = null;
+
+function isOutboundHttpLoggingEnabled(): boolean {
+    return process.env.AZURE_OPENAI_LOG_OUTBOUND_HTTP !== 'false';
+}
+
+function getOutboundRequestDetails(input: string | URL | Request, init?: RequestInit): { method: string; url: string } {
+    if (input instanceof Request) {
+        return {
+            method: init?.method || input.method || 'GET',
+            url: input.url
+        };
+    }
+
+    return {
+        method: init?.method || 'GET',
+        url: input.toString()
+    };
+}
+
+function sanitizeOutboundUrl(rawUrl: string): string {
+    try {
+        const url = new URL(rawUrl);
+        for (const key of [...url.searchParams.keys()]) {
+            if (key.toLowerCase() !== 'api-version') {
+                url.searchParams.set(key, '[redacted]');
+            }
+        }
+        return url.toString();
+    } catch {
+        return '[unparseable URL]';
+    }
+}
+
+async function loggedFetch(input: string | URL | Request, init?: RequestInit): Promise<Response> {
+    if (!isOutboundHttpLoggingEnabled()) {
+        return fetch(input, init);
+    }
+
+    const { method, url } = getOutboundRequestDetails(input, init);
+    const sanitizedUrl = sanitizeOutboundUrl(url);
+    const startTime = Date.now();
+    console.info(`${OUTBOUND_HTTP_LOG_PREFIX} ${method} ${sanitizedUrl}`);
+
+    try {
+        const response = await fetch(input, init);
+        const durationMs = Date.now() - startTime;
+        const requestId =
+            response.headers.get('apim-request-id') ||
+            response.headers.get('x-ms-request-id') ||
+            response.headers.get('x-request-id') ||
+            'n/a';
+        console.info(
+            `${OUTBOUND_HTTP_LOG_PREFIX} ${method} ${sanitizedUrl} -> ${response.status} ${response.statusText || ''} (${durationMs}ms, request-id: ${requestId})`
+        );
+        return response;
+    } catch (error) {
+        const durationMs = Date.now() - startTime;
+        console.error(
+            `${OUTBOUND_HTTP_LOG_PREFIX} ${method} ${sanitizedUrl} -> network error (${durationMs}ms):`,
+            error
+        );
+        throw error;
+    }
+}
+
+function getAzureOpenAIEndpoint(): string | undefined {
+    const rawEndpoint = process.env.AZURE_OPENAI_ENDPOINT?.trim();
+    if (!rawEndpoint) return undefined;
+
+    let parsedEndpoint: URL;
+    try {
+        parsedEndpoint = new URL(rawEndpoint);
+    } catch {
+        throw new ServerConfigurationError('Server configuration error: AZURE_OPENAI_ENDPOINT must be a valid URL.');
+    }
+
+    if (parsedEndpoint.pathname !== '/' && parsedEndpoint.pathname !== '') {
+        throw new ServerConfigurationError(
+            'Server configuration error: AZURE_OPENAI_ENDPOINT must be the Azure OpenAI resource root, for example https://your-resource-name.openai.azure.com. Do not include /openai, /deployments, /images, or api-version.'
+        );
+    }
+
+    return parsedEndpoint.origin;
+}
+
+function getAzureOpenAIConfig(): AzureOpenAIConfig & { client: OpenAI } {
+    const endpoint = getAzureOpenAIEndpoint();
+    const deploymentName = process.env.AZURE_OPENAI_IMAGE_DEPLOYMENT?.trim();
+
+    const missingVariables: string[] = [];
+    if (!endpoint) missingVariables.push('AZURE_OPENAI_ENDPOINT');
+    if (!deploymentName) missingVariables.push('AZURE_OPENAI_IMAGE_DEPLOYMENT');
+
+    if (missingVariables.length > 0) {
+        throw new ServerConfigurationError(`Server configuration error: missing ${missingVariables.join(', ')}.`);
+    }
+
+    if (!endpoint || !deploymentName) {
+        throw new ServerConfigurationError('Server configuration error: invalid Azure OpenAI configuration.');
+    }
+
+    const configKey = `${endpoint}\0${deploymentName}`;
+    if (!cachedAzureOpenAIClient || cachedAzureOpenAIConfigKey !== configKey) {
+        const credential = new DefaultAzureCredential();
+        const azureADTokenProvider = getBearerTokenProvider(credential, AZURE_OPENAI_SCOPE);
+
+        cachedAzureOpenAIClient = new OpenAI({
+            baseURL: `${endpoint}/openai/v1`,
+            apiKey: azureADTokenProvider,
+            fetch: loggedFetch
+        });
+        cachedAzureOpenAIConfigKey = configKey;
+    }
+
+    return { client: cachedAzureOpenAIClient, endpoint, deploymentName };
+}
+
+function getAzureResourceNotFoundMessage(): string {
+    return [
+        'Azure OpenAI returned 404 Resource not found.',
+        'Check that AZURE_OPENAI_ENDPOINT is the Azure OpenAI resource root,',
+        'and AZURE_OPENAI_IMAGE_DEPLOYMENT exactly matches the model or deployment name accepted by your Azure OpenAI v1 endpoint.',
+        'The deployment name may differ from the model name gpt-image-2.'
+    ].join(' ');
+}
 
 const outputDir = path.resolve(process.cwd(), 'generated-images');
 
@@ -76,11 +212,11 @@ function sha256(data: string): string {
 export async function POST(request: NextRequest) {
     console.log('Received POST request to /api/images');
 
-    if (!process.env.OPENAI_API_KEY) {
-        console.error('OPENAI_API_KEY is not set.');
-        return NextResponse.json({ error: 'Server configuration error: API key not found.' }, { status: 500 });
-    }
+    let azureConfig: AzureOpenAIConfig | null = null;
+
     try {
+        const { client: openai, deploymentName, endpoint } = getAzureOpenAIConfig();
+        azureConfig = { endpoint, deploymentName };
         let effectiveStorageMode: 'fs' | 'indexeddb';
         const explicitMode = process.env.NEXT_PUBLIC_IMAGE_STORAGE_MODE;
         const isOnVercel = process.env.VERCEL === '1';
@@ -119,13 +255,13 @@ export async function POST(request: NextRequest) {
 
         const mode = formData.get('mode') as 'generate' | 'edit' | null;
         const prompt = formData.get('prompt') as string | null;
-        const model =
-            (formData.get('model') as
-                | 'gpt-image-1'
-                | 'gpt-image-1-mini'
-                | 'gpt-image-1.5'
-                | 'gpt-image-2'
-                | null) || 'gpt-image-2';
+        const model = (formData.get('model') as string | null) || 'gpt-image-2';
+        if (model !== 'gpt-image-2') {
+            return NextResponse.json(
+                { error: 'Unsupported model. This deployment supports gpt-image-2 only.' },
+                { status: 400 }
+            );
+        }
 
         console.log(`Mode: ${mode}, Model: ${model}, Prompt: ${prompt ? prompt.substring(0, 50) + '...' : 'N/A'}`);
 
@@ -153,7 +289,7 @@ export async function POST(request: NextRequest) {
                 (formData.get('moderation') as OpenAI.Images.ImageGenerateParams['moderation']) || 'auto';
 
             const baseParams = {
-                model,
+                model: deploymentName,
                 prompt,
                 n: Math.max(1, Math.min(n || 1, 10)),
                 size,
@@ -271,13 +407,13 @@ export async function POST(request: NextRequest) {
                     headers: {
                         'Content-Type': 'text/event-stream',
                         'Cache-Control': 'no-cache',
-                        'Connection': 'keep-alive'
+                        Connection: 'keep-alive'
                     }
                 });
             }
 
             const params: OpenAI.Images.ImageGenerateParams = baseParams;
-            console.log('Calling OpenAI generate with params:', params);
+            console.log('Calling Azure OpenAI generate with params:', params);
             result = await openai.images.generate(params);
         } else if (mode === 'edit') {
             const n = parseInt((formData.get('n') as string) || '1', 10);
@@ -299,7 +435,7 @@ export async function POST(request: NextRequest) {
             const maskFile = formData.get('mask') as File | null;
 
             const baseEditParams = {
-                model,
+                model: deploymentName,
                 prompt,
                 image: imageFiles,
                 n: Math.max(1, Math.min(n || 1, 10)),
@@ -309,7 +445,7 @@ export async function POST(request: NextRequest) {
 
             // Handle streaming mode for editing
             if (streamEnabled) {
-                console.log('Calling OpenAI edit with streaming, params:', {
+                console.log('Calling Azure OpenAI edit with streaming, params:', {
                     ...baseEditParams,
                     stream: true,
                     partial_images: partialImagesCount,
@@ -415,7 +551,7 @@ export async function POST(request: NextRequest) {
                     headers: {
                         'Content-Type': 'text/event-stream',
                         'Cache-Control': 'no-cache',
-                        'Connection': 'keep-alive'
+                        Connection: 'keep-alive'
                     }
                 });
             }
@@ -425,7 +561,7 @@ export async function POST(request: NextRequest) {
                 ...(maskFile ? { mask: maskFile } : {})
             };
 
-            console.log('Calling OpenAI edit with params:', {
+            console.log('Calling Azure OpenAI edit with params:', {
                 ...params,
                 image: `[${imageFiles.map((f) => f.name).join(', ')}]`,
                 mask: maskFile ? maskFile.name : 'N/A'
@@ -435,10 +571,10 @@ export async function POST(request: NextRequest) {
             return NextResponse.json({ error: 'Invalid mode specified' }, { status: 400 });
         }
 
-        console.log('OpenAI API call successful.');
+        console.log('Azure OpenAI API call successful.');
 
         if (!result || !Array.isArray(result.data) || result.data.length === 0) {
-            console.error('Invalid or empty data received from OpenAI API:', result);
+            console.error('Invalid or empty data received from Azure OpenAI API:', result);
             return NextResponse.json({ error: 'Failed to retrieve image data from API.' }, { status: 500 });
         }
 
@@ -497,6 +633,10 @@ export async function POST(request: NextRequest) {
             if ('status' in error && typeof error.status === 'number') {
                 status = error.status;
             }
+        }
+
+        if (status === 404 && azureConfig) {
+            errorMessage = getAzureResourceNotFoundMessage();
         }
 
         return NextResponse.json({ error: errorMessage }, { status });

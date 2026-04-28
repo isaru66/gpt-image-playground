@@ -87,7 +87,7 @@ export function getModelRates(model: GptImageModel): ModelRates {
 
 /**
  * Estimates the cost of a GPT image model API call based on token usage.
- * @param usage - The usage object from the OpenAI API response.
+ * @param usage - The usage object from the Azure OpenAI API response.
  * @param model - The model used.
  * @returns CostDetails object or null if usage data is invalid.
  */

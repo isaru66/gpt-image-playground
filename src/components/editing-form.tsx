@@ -11,7 +11,9 @@ import { Select, SelectContent, SelectItem, SelectTrigger, SelectValue } from '@
 import { Slider } from '@/components/ui/slider';
 import { Textarea } from '@/components/ui/textarea';
 import { Tooltip, TooltipContent, TooltipTrigger } from '@/components/ui/tooltip';
+import type { GptImageModel } from '@/lib/cost-utils';
 import { getPresetTooltip, validateGptImage2Size } from '@/lib/size-utils';
+import type { SizePreset } from '@/lib/size-utils';
 import {
     Upload,
     Eraser,
@@ -41,9 +43,6 @@ type DrawnPoint = {
     y: number;
     size: number;
 };
-
-import type { GptImageModel } from '@/lib/cost-utils';
-import type { SizePreset } from '@/lib/size-utils';
 
 export type EditingFormData = {
     prompt: string;
@@ -178,19 +177,17 @@ export function EditingForm({
 
     const isGptImage2 = editModel === 'gpt-image-2';
     const customSizeValidation =
-        editSize === 'custom'
-            ? validateGptImage2Size(editCustomWidth, editCustomHeight)
-            : { valid: true as const };
+        editSize === 'custom' ? validateGptImage2Size(editCustomWidth, editCustomHeight) : { valid: true as const };
     const customSizeInvalid = editSize === 'custom' && !customSizeValidation.valid;
 
-    // Disable streaming when editN > 1 (OpenAI limitation)
+    // Disable streaming when editN > 1 (API limitation)
     React.useEffect(() => {
         if (editN[0] > 1 && enableStreaming) {
             setEnableStreaming(false);
         }
     }, [editN, enableStreaming, setEnableStreaming]);
 
-    // 'custom' is only valid on gpt-image-2; reset when switching to a legacy model
+    // Keep the form valid if historical state ever contains a non-gpt-image-2 model.
     React.useEffect(() => {
         if (!isGptImage2 && editSize === 'custom') {
             setEditSize('auto');
@@ -526,7 +523,9 @@ export function EditingForm({
                             </Button>
                         )}
                     </div>
-                    <CardDescription className='mt-1 text-white/60'>Modify an existing image with a text prompt.</CardDescription>
+                    <CardDescription className='mt-1 text-white/60'>
+                        Modify an existing image with a text prompt.
+                    </CardDescription>
                 </div>
                 <ModeToggle currentMode={currentMode} onModeChange={onModeChange} />
             </CardHeader>
@@ -537,7 +536,10 @@ export function EditingForm({
                             Model
                         </Label>
                         <div className='flex items-center gap-4'>
-                            <Select value={editModel} onValueChange={(value) => setEditModel(value as EditingFormData['model'])} disabled={isLoading}>
+                            <Select
+                                value={editModel}
+                                onValueChange={(value) => setEditModel(value as EditingFormData['model'])}
+                                disabled={isLoading}>
                                 <SelectTrigger
                                     id='edit-model-select'
                                     className='w-[180px] rounded-md border border-white/20 bg-black text-white focus:border-white/50 focus:ring-white/50'>
@@ -546,15 +548,6 @@ export function EditingForm({
                                 <SelectContent className='border-white/20 bg-black text-white'>
                                     <SelectItem value='gpt-image-2' className='focus:bg-white/10'>
                                         gpt-image-2
-                                    </SelectItem>
-                                    <SelectItem value='gpt-image-1.5' className='focus:bg-white/10'>
-                                        gpt-image-1.5
-                                    </SelectItem>
-                                    <SelectItem value='gpt-image-1' className='focus:bg-white/10'>
-                                        gpt-image-1
-                                    </SelectItem>
-                                    <SelectItem value='gpt-image-1-mini' className='focus:bg-white/10'>
-                                        gpt-image-1-mini
                                     </SelectItem>
                                 </SelectContent>
                             </Select>
@@ -565,8 +558,7 @@ export function EditingForm({
                                     </TooltipTrigger>
                                     <TooltipContent className='max-w-[280px]'>
                                         gpt-image-2 always processes reference images at high fidelity. This improves
-                                        edit quality but uses more input image tokens per request than
-                                        gpt-image-1.5&apos;s default fidelity.
+                                        edit quality but uses more input image tokens per request.
                                     </TooltipContent>
                                 </Tooltip>
                             )}
@@ -578,7 +570,7 @@ export function EditingForm({
                                             checked={enableStreaming}
                                             onCheckedChange={(checked) => setEnableStreaming(!!checked)}
                                             disabled={isLoading || editN[0] > 1}
-                                            className='border-white/40 data-[state=checked]:border-white data-[state=checked]:bg-white data-[state=checked]:text-black disabled:cursor-not-allowed disabled:opacity-50'
+                                            className='border-white/40 disabled:cursor-not-allowed disabled:opacity-50 data-[state=checked]:border-white data-[state=checked]:bg-white data-[state=checked]:text-black'
                                         />
                                         <Label
                                             htmlFor='edit-enable-streaming'
@@ -947,7 +939,7 @@ export function EditingForm({
                                 </div>
                                 <p className='text-xs text-white/50'>
                                     {(editCustomWidth * editCustomHeight).toLocaleString()} pixels (
-                                    {((editCustomWidth * editCustomHeight) / 8_294_400 * 100).toFixed(1)}% of max) ·{' '}
+                                    {(((editCustomWidth * editCustomHeight) / 8_294_400) * 100).toFixed(1)}% of max) ·{' '}
                                     {editCustomWidth > 0 && editCustomHeight > 0
                                         ? `${(Math.max(editCustomWidth, editCustomHeight) / Math.min(editCustomWidth, editCustomHeight)).toFixed(2)}:1 ratio`
                                         : '—'}

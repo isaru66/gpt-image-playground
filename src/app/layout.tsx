@@ -15,7 +15,7 @@ const geistMono = Geist_Mono({
 
 export const metadata: Metadata = {
     title: 'GPT Image Playground',
-    description: "Generate and edit images using OpenAI's GPT Image models.",
+    description: "Generate and edit images using Azure OpenAI's gpt-image-2 deployment.",
     icons: {
         icon: '/favicon.svg'
     }

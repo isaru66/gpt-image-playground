@@ -1,0 +1,13 @@
+.env*
+.git
+.next
+coverage
+Dockerfile
+generated-images
+node_modules
+npm-debug.log*
+out
+README.md
+yarn-debug.log*
+yarn-error.log*
+
